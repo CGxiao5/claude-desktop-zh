@@ -12,7 +12,7 @@ r"""
   - 配置 ID 须为小写 UUID（/^[a-f0-9-]{36}$/，取自本版 app.asar 的校验逻辑）。
 
 凭据来源（唯一且明确）：汉化包根目录 gateway.json（与 Claude汉化.cmd 同级），
-由用户复制 gateway.example.json 并填入自己的网关地址与 API Key。
+由用户自行创建并填入自己的网关地址与 API Key。
 未提供则跳过本步骤（exit 3），保留官方登录流程，不算错误。
 
 用法：
@@ -143,11 +143,11 @@ def write_json(path, obj):
 def apply():
     if not os.path.exists(GW_FILE):
         log('未找到 gateway.json，跳过免登录配置（启动后走官方登录流程）。')
-        log('  如需启用：复制 gateway.example.json 为 gateway.json，填入网关地址与 API Key 后重装。')
+        log('  如需启用：在包根目录创建 gateway.json（含 baseUrl、apiKey）后重装。')
         return 3
     gw = read_json(GW_FILE)
     if not isinstance(gw, dict):
-        log('错误：gateway.json 不是合法的 JSON 对象，请对照 gateway.example.json 检查语法。')
+        log('错误：gateway.json 不是合法的 JSON 对象，请检查 JSON 语法。')
         return 1
 
     base = str(gw.get('baseUrl') or '').strip()

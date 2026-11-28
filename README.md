@@ -90,7 +90,7 @@
 | **`3`** | 彻底卸载 Claude | 先扫描展示清单 → 二次确认后彻底清理应用包、本地数据、快捷方式与注册表残留（**不删云端聊天记录**） |
 | **`0`** | 退出 | 退出管理工具 |
 
-> **可选配置**：如需配置官方第三方推理网关（3P 模式）跳过登录页，可复制根目录 [gateway.example.json](gateway.example.json) 为 `gateway.json` 填入地址与密钥后重装（`gateway.json` 已在 `.gitignore` 中排除，不会泄露）。
+> **可选配置**：如需配置官方第三方推理网关（3P 模式）跳过登录页，可在根目录创建 `gateway.json`（包含 `baseUrl`、`apiKey` 字段）后重装；`gateway.json` 已在 `.gitignore` 中排除，不会提交到仓库。
 
 ---
 
@@ -113,11 +113,13 @@
 claude-desktop-zh/
 ├── Claude汉化.cmd                     # 唯一入口：一体化交互菜单（GBK/cp936 编码）
 ├── README.md
+├── LICENSE
+├── .gitattributes
 ├── .gitignore
 ├── docs/
 │   └── screenshots/                   # README 效果展示截图（screenshot-01 ~ 05）
 └── zh/
-    ├── python/                        # 内置精简 Python 3.15 运行时（纯离线）
+    ├── python/                        # 内置精简 Python 3.15 运行时（293 文件 / 约 15 MB，纯离线）
     ├── resources/
     │   ├── translations/
     │   │   └── zh-store.json          # ★ 统一词条仓库唯一真相源
@@ -151,6 +153,8 @@ claude-desktop-zh/
         ├── make_manifest_app.js       # app.asar 注入清单（shell/frame-shell/.skill/3P 路由）
         ├── build_zh_dict.js           # 合并仓库与基础词库生成目标词表
         ├── build_additions.py         # 由 zh-store.json 生成 resources 下三份构建产物
+        ├── manual_extra.py / manual_fuzzy.py / shell_manual.py / audit_matched.json / shell_fe_ids.json
+        ├── build_embedded_python.py / _probe_closure.py
         ├── asar_tool.js / asar_repack.js / asar_patch_wl.js
         ├── verify_state.py            # 23 项安装态 / 卸载态全量校验
         └── sync_check.py              # 仓库 ↔ 构建产物 ↔ 部署态四维一致性校验

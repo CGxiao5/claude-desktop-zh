@@ -1337,7 +1337,7 @@ if (-not $storeMsixMode) {
 }
 
 # ---------- 7h. 免登录网关配置（可选；Claude 官方第三方推理 3P 模式，非破解） ----------
-# 凭据来源唯一且明确：包根目录 gateway.json（用户复制 gateway.example.json 填写）。
+# 凭据来源唯一且明确：包根目录 gateway.json（用户自行创建）。
 # 校验与写入逻辑全在 apply-gateway-config.py：exit 0=已写入 3=未提供/已有他人配置 1=校验失败。
 Write-Step '[7h] 免登录网关配置（可选）...'
 $gwScript = Join-Path $PSScriptRoot 'apply-gateway-config.py'
