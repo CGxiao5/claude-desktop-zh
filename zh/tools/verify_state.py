@@ -71,14 +71,16 @@ ZH_HOME = os.path.join(os.environ.get('USERPROFILE', ''), '.claude', 'zh')
 _ctx = os.path.join(ZH_HOME, 'install-context.json')
 PKG = None
 VERSION = None
+_ctx_data = {}
 if os.path.isfile(_ctx):
     try:
-        _c = json.load(open(_ctx, encoding='utf-8'))
-        if _c.get('pkgPath') and os.path.isdir(_c['pkgPath']):
-            PKG = _c['pkgPath']
-            VERSION = _c.get('version')
+        _ctx_data = json.load(open(_ctx, encoding='utf-8'))
+        if _ctx_data.get('pkgPath') and os.path.isdir(_ctx_data['pkgPath']):
+            PKG = _ctx_data['pkgPath']
+            VERSION = _ctx_data.get('version')
     except Exception:
         pass
+STORE_MSIX_MODE = (_ctx_data.get('mode') == 'store-msix')
 if not PKG:
     _wa = r'C:\Program Files\WindowsApps'
     if os.path.isdir(_wa):
@@ -210,7 +212,7 @@ def asar_integrity_selfcheck():
             exeb = f.read()
     except Exception as e:
         return None, 'claude.exe 读取失败: %s' % e
-    m = re.search(rb'\[\{"file":"resources\\\\app\.asar","alg":"SHA256","value":"([0-9a-f]{64})"\}\]', exeb)
+    m = re.search(rb'\{"file":"resources\\\\app\.asar","alg":"SHA256","value":"([0-9a-f]{64})"\}', exeb)
     if not m:
         return None, 'exe 内未找到 asar integrity 记录'
     want = m.group(1).decode('ascii')
@@ -307,10 +309,33 @@ def _js_patch_targets(assets_dir):
     return names or list(LEGACY_JS_FILES)
 
 
+def read_asar_entry(asar_path, rel_path):
+    """从 asar 归档内按相对路径读取指定条目字节内容。"""
+    with open(asar_path, 'rb') as f:
+        data = f.read()
+    _, _, files, _ = parse_asar(data)
+    rel = rel_path.lstrip('/')
+    for it in files:
+        if it['path'].lstrip('/') == rel:
+            return bytes(data[it['start']:it['start'] + it['size']])
+    return None
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'auto'
-    fe = load(I18N)
-    shell = load(SHELL)
+    ion_asar = os.path.join(RES, 'ion-dist.asar')
+    if STORE_MSIX_MODE and os.path.isfile(ion_asar):
+        try:
+            fe = json.loads(read_asar_entry(ion_asar, 'i18n/id-ID.json').decode('utf-8'))
+        except Exception:
+            fe = None
+        try:
+            shell = json.loads(read_asar_entry(ASAR, 'resources/i18n/id-ID.json').decode('utf-8'))
+        except Exception:
+            shell = None
+    else:
+        fe = load(I18N)
+        shell = load(SHELL)
     conf = load(CONF) or {}
     # 状态判定：locale 为主证据，但不能作为唯一证据——config.json 由 Claude
     # 首次启动后生成，全新安装时并不存在（安装脚本会打印"[警告] 未找到
@@ -319,19 +344,32 @@ def main():
     # 安装态证据：二者由安装写入，卸载时随 .claude\zh 一并删除。
     _evidences = [os.path.join(ZH_HOME, n)
                   for n in ('install-context.json', 'state.json')]
-    installed = bool(fe) and (conf.get('locale') == 'zh-Hans'
+    expected_locale = 'id-ID' if STORE_MSIX_MODE else 'zh-Hans'
+    installed = bool(fe) and (conf.get('locale') == expected_locale
                               or any(os.path.isfile(p) for p in _evidences))
 
     print('=' * 66)
-    print('  汉化状态核验  |  判定: %s' % ('已安装(汉化态)' if installed else '已卸载(英文态)'))
+    print('  汉化状态核验  |  判定: %s%s' % (
+        '已安装(汉化态)' if installed else '已卸载(英文态)',
+        ' [Store自签]' if (installed and STORE_MSIX_MODE) else ''))
     print('=' * 66)
 
     if installed:
         print('\n[1] 词表文件部署（期望：存在且为中文）')
-        for p, name in ((I18N, 'ion-dist/i18n/zh-Hans.json'),
-                        (DYN, 'ion-dist/i18n/dynamic/zh-Hans.json'),
-                        (SHELL, 'resources/zh-Hans.json (shell)')):
-            chk(os.path.exists(p), name)
+        if STORE_MSIX_MODE:
+            dz = None
+            try:
+                dz = json.loads(read_asar_entry(ion_asar, 'i18n/dynamic/id-ID.json').decode('utf-8'))
+            except Exception:
+                pass
+            chk(bool(fe), 'ion-dist.asar/i18n/id-ID.json (槽位)')
+            chk(bool(dz), 'ion-dist.asar/i18n/dynamic/id-ID.json (槽位)')
+            chk(bool(shell), 'app.asar/resources/i18n/id-ID.json (shell 槽位)')
+        else:
+            for p, name in ((I18N, 'ion-dist/i18n/zh-Hans.json'),
+                            (DYN, 'ion-dist/i18n/dynamic/zh-Hans.json'),
+                            (SHELL, 'resources/zh-Hans.json (shell)')):
+                chk(os.path.exists(p), name)
         if fe:
             cjk = sum(1 for v in fe.values() if isinstance(v, str) and CJK.search(v))
             print('      前端词表 %d 条，其中含中文 %d 条' % (len(fe), cjk))
@@ -346,22 +384,50 @@ def main():
             # 已就此打印"[警告] 未找到 config.json，将在首次启动后生效"。
             # 属预期过渡态，不计为失败（服务首次自愈时会补写 locale）。
             print('      [跳过] config.json 尚未生成（Claude 首次启动后写入，属预期）')
+        elif STORE_MSIX_MODE:
+            chk(conf.get('locale') == 'id-ID', 'locale 为 id-ID（槽位模式）')
         else:
             chk(conf.get('locale') == 'zh-Hans', 'locale 为 zh-Hans')
 
         print('\n[3] 本轮新增 FE 词条落盘核验')
         if fe:
+            _en_filter = None
+            if STORE_MSIX_MODE and os.path.isfile(ion_asar):
+                try:
+                    _en_filter = json.loads(read_asar_entry(ion_asar, 'i18n/en-US.json').decode('utf-8'))
+                except Exception:
+                    _en_filter = None
             for label, keys in (('第8轮 19 条', NEW_KEYS), ('第9轮 35 条', NEW_KEYS_R9)):
-                miss = [k for k in keys if k not in fe]
-                bad = [k for k in keys if k in fe and not CJK.search(str(fe[k]))]
+                active_keys = [k for k in keys if _en_filter is None or k in _en_filter]
+                miss = [k for k in active_keys if k not in fe]
+                bad = [k for k in active_keys if k in fe and not CJK.search(str(fe[k]))]
                 chk(not miss and not bad,
-                    '%s新增 key 均已写入且为中文' % label,
+                    '%s新增 key 均已写入且为中文 (%d/%d 适用)' % (label, len(active_keys), len(keys)),
                     ('缺失 %s' % miss) if miss else (('非中文 %s' % bad) if bad else '全部命中'))
         else:
             chk(False, '前端词表不存在')
 
         print('\n[3b] dynamic 词表（仓库优先 overlay）核验')
-        if os.path.exists(DYN):
+        if STORE_MSIX_MODE:
+            try:
+                dz = json.loads(read_asar_entry(ion_asar, 'i18n/dynamic/id-ID.json').decode('utf-8'))
+            except Exception:
+                dz = None
+            dyn_en_bytes = read_asar_entry(ion_asar, 'i18n/dynamic/en-US.json')
+            dyn_en_obj = json.loads(dyn_en_bytes.decode('utf-8')) if dyn_en_bytes else {}
+            if dz is not None:
+                store_path = os.path.join(os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__))), 'resources', 'translations', 'zh-store.json')
+                if os.path.exists(store_path):
+                    _s = json.load(open(store_path, encoding='utf-8'))['namespaces']
+                    dyn_keys = [k for k in _s['fe-key'] if k in dyn_en_obj]
+                    ok_n = sum(1 for k in dyn_keys if isinstance(dz.get(k), str) and CJK.search(dz[k]))
+                    bad = len(dyn_keys) - ok_n
+                    chk(bad == 0, 'dynamic key（%d 条）部署值均为中文' % len(dyn_keys),
+                        '中文 %d / 异常 %d' % (ok_n, bad))
+            else:
+                chk(False, 'ion-dist.asar/i18n/dynamic/id-ID.json 不存在')
+        elif os.path.exists(DYN):
             dz = load(DYN) or {}
             store_path = os.path.join(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__))), 'resources', 'translations', 'zh-store.json')
@@ -472,28 +538,53 @@ def main():
             ('异常不匹配 %s' % real[:3]) if real else
             ('全部 MATCH（原生模块 %d 个不校验，属预期）' % len(native)))
 
-    print('\n[6] 前端白名单 / 标题栏补丁')
-    A1 = os.path.join(ION, 'assets', 'v1')
-    # 标题栏补丁以 \uXXXX 大写/小写转义形态写入（Latin1 字节级），
-    # 需检测码点落在 CJK 区间的转义序列
-    esc = re.compile(rb'\\u([0-9a-fA-F]{4})')
-    for n in _js_patch_targets(A1):
-        p = os.path.join(A1, n)
-        bp = os.path.join(BAK_DIR, n)
-        if not os.path.exists(p):
-            chk(False, '文件不存在 %s' % n)
-            continue
-        b = open(p, 'rb').read()
-        if os.path.exists(bp):
-            same = (b == open(bp, 'rb').read())
-            if installed:
-                chk(not same, '%s 已打补丁（与原始备份不同）' % n)
-            else:
-                chk(same, '%s 已字节级还原为原始版本' % n)
-        chars = {chr(int(m.group(1), 16)) for m in esc.finditer(b)}
-        cjk = {c for c in chars if '\u4e00' <= c <= '\u9fff'}
-        if cjk:
-            print('        CJK 转义字符: %s' % ''.join(sorted(cjk))[:24])
+    print('\n[6] 前端白名单 / 标题栏补丁 / 语言锁定')
+    if STORE_MSIX_MODE and os.path.isfile(ion_asar):
+        with open(ion_asar, 'rb') as _f:
+            _ion_blob = _f.read()
+        chk(b'localName:"\\u4E2D\\u6587"' in _ion_blob, 'ion-dist.asar 语言名映射已替换为中文')
+        chk(bool(re.search(rb'var [A-Za-z0-9_$]+="id-ID"\s*,', _ion_blob)), 'ion-dist.asar 启动语言已锁定为 id-ID')
+        chk(b'return"id-ID"' in _ion_blob, 'ion-dist.asar Pd() 已锁定返回 id-ID')
+        if os.path.isfile(ASAR):
+            with open(ASAR, 'rb') as _af:
+                _app_blob = _af.read()
+            chk(b'new Response(await(0,' in _app_blob, 'app.asar /i18n/ 路由已改为 readFile 直读 ASAR')
+        _mf = os.path.join(PKG, 'AppxManifest.xml')
+        if os.path.isfile(_mf):
+            _mtxt = open(_mf, encoding='utf-8', errors='replace').read()
+            chk('DisplayName="Claude"' in _mtxt or 'DisplayName="Claude 中文版"' in _mtxt, 'VisualElements DisplayName 已配置')
+        _sp_dir = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Claude-3p',
+                               'local-agent-mode-sessions', 'skills-plugin')
+        if os.path.isdir(_sp_dir):
+            _mds = []
+            for _dp, _dn, _fn in os.walk(_sp_dir):
+                if 'SKILL.md' in _fn and os.path.basename(_dp) in ('docx', 'pdf', 'pptx', 'xlsx'):
+                    _mds.append(os.path.join(_dp, 'SKILL.md'))
+            if _mds:
+                _ok_md = all(CJK.search(open(p, encoding='utf-8', errors='replace').read(600)) for p in _mds)
+                chk(_ok_md, 'skills-plugin 内置 SKILL.md 描述已汉化 (%d 个)' % len(_mds))
+    else:
+        A1 = os.path.join(ION, 'assets', 'v1')
+        # 标题栏补丁以 \uXXXX 大写/小写转义形态写入（Latin1 字节级），
+        # 需检测码点落在 CJK 区间的转义序列
+        esc = re.compile(rb'\\u([0-9a-fA-F]{4})')
+        for n in _js_patch_targets(A1):
+            p = os.path.join(A1, n)
+            bp = os.path.join(BAK_DIR, n)
+            if not os.path.exists(p):
+                chk(False, '文件不存在 %s' % n)
+                continue
+            b = open(p, 'rb').read()
+            if os.path.exists(bp):
+                same = (b == open(bp, 'rb').read())
+                if installed:
+                    chk(not same, '%s 已打补丁（与原始备份不同）' % n)
+                else:
+                    chk(same, '%s 已字节级还原为原始版本' % n)
+            chars = {chr(int(m.group(1), 16)) for m in esc.finditer(b)}
+            cjk = {c for c in chars if '\u4e00' <= c <= '\u9fff'}
+            if cjk:
+                print('        CJK 转义字符: %s' % ''.join(sorted(cjk))[:24])
 
     print('\n[7] 词条仓库持久性')
     store = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -508,11 +599,14 @@ def main():
         chk(False, '词条仓库存在')
 
     print('\n[8] 补丁日志')
-    log = os.path.join(ZH_HOME, 'backup', 'asar-source-patch-log.json')
-    if installed:
-        chk(os.path.exists(log), 'asar 补丁日志存在（卸载时可精确还原）')
+    if STORE_MSIX_MODE:
+        print('      Store 自签模式通过卸载 ClaudeZhDesktop 还原，无补丁日志属预期')
     else:
-        chk(not os.path.exists(log), 'asar 补丁日志已随还原清除')
+        log = os.path.join(ZH_HOME, 'backup', 'asar-source-patch-log.json')
+        if installed:
+            chk(os.path.exists(log), 'asar 补丁日志存在（卸载时可精确还原）')
+        else:
+            chk(not os.path.exists(log), 'asar 补丁日志已随还原清除')
 
     # ---- [9] 内核 claude.exe（2026-10-15 新增：并发空日志覆盖事故后补盲区） ----
     # 安装态：字符串表中文在位 + kernel-patch-log 每条与二进制逐点一致（可还原）
@@ -605,7 +699,19 @@ def main():
     _svc = _query_service('Claude_zh')
     _su = os.path.join(os.environ.get('APPDATA', ''),
                        'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
-    if installed:
+    if installed and STORE_MSIX_MODE:
+        chk(_svc is None, 'Store 自签模式无需注册 Claude_zh 服务')
+        _desk = os.path.join(os.environ.get('USERPROFILE', ''), 'Desktop')
+        _lnk_zh = os.path.join(_desk, 'Claude 中文版.lnk')
+        _lnk_orig = os.path.join(_desk, 'Claude.lnk')
+        _lnk_ok = False
+        if os.path.exists(_lnk_orig):
+            try:
+                _lnk_ok = b'ClaudeZhDesktop' in open(_lnk_orig, 'rb').read().replace(b'\x00', b'')
+            except Exception:
+                pass
+        chk(_lnk_ok or os.path.exists(_lnk_zh), '桌面快捷方式已指向汉化包')
+    elif installed:
         chk(os.path.exists(os.path.join(ZH_HOME, 'zh_service.py')),
             '服务宿主 zh_service.py 已部署到 .claude\\zh')
         if _svc is None:
@@ -647,6 +753,7 @@ def main():
             _gmeta = load(os.path.join(_lib, '_meta.json')) or {}
             chk(_gmeta.get('appliedId') == _gid,
                 'configLibrary 索引 appliedId 指向该配置')
+    else:
         chk(not os.path.exists(ZH_HOME), '%USERPROFILE%\\.claude\\zh 已删除')
 
     print('\n' + '=' * 66)

@@ -310,15 +310,23 @@ def main():
                 walk(e['files'], fp)
             else:
                 files.append({'path': fp, 'start': base + int(e.get('offset', 0)),
-                              'size': e.get('size', 0), 'integrity': e.get('integrity')})
+                              'size': e.get('size', 0),
+                              'end': base + int(e.get('offset', 0)) + e.get('size', 0),
+                              'integrity': e.get('integrity')})
     walk(j.get('files', {}), '')
+
+    spec2 = importlib.util.spec_from_file_location(
+        'tas', os.path.join(ROOT, 'scripts', 'translate-asar-source.py'))
+    tas = importlib.util.module_from_spec(spec2)
+    sys.argv = [sys.argv[0]]
+    spec2.loader.exec_module(tas)
 
     tbl_asar = zhstore.get(zhstore.ASAR_SOURCE)
     entries = {}
     touched = set()
     for en, info in tbl_asar.items():
         zh = info['zh'] if isinstance(info, dict) else info
-        nb = en.encode('latin-1', 'replace')
+        nb = tas.key_bytes(en)
         b = zh.encode('utf-8')
         if len(b) > len(nb):
             continue
@@ -329,38 +337,31 @@ def main():
             i = data.find(padded, i)
             if i < 0:
                 break
-            for f in files:
-                if f['start'] <= i < f['start'] + f['size'] and f['path'].endswith('.js'):
-                    offs.append(i)
-                    touched.add(f['path'])
-                    break
+            f = tas.file_at(files, i)
+            if f is not None:
+                offs.append(i)
+                touched.add(f['path'])
             i += 1
         if offs:
             entries[en] = {'offsets': offs, 'zh': zh}
     print('  重建词条 %d 条 / 涉及文件 %d 个' % (len(entries), len(touched)))
 
     # integrity：旧值 = 还原内容后重算；新值 = 当前内容
-    spec2 = importlib.util.spec_from_file_location(
-        'tas', os.path.join(ROOT, 'scripts', 'translate-asar-source.py'))
-    tas = importlib.util.module_from_spec(spec2)
-    sys.argv = [sys.argv[0]]
-    spec2.loader.exec_module(tas)
-
     integ = {'files': {}, 'exe': None}
     hdr_cur = bytes(hdr_raw)
-    hdr_old = hdr_cur
+    updates = {}
     for f in files:
         if f['path'] not in touched or not f.get('integrity'):
             continue
         itg = f['integrity']
         bs = itg.get('blockSize', 4194304)
-        cur_c = bytes(data[f['start']:f['start'] + f['size']])
+        cur_c = bytes(data[f['start']:f['end']])
         new_hash, new_blocks = sha(cur_c), [sha(cur_c[i:i + bs]) for i in range(0, len(cur_c), bs)]
         # 还原内容（等长替换回英文 + 空格）
         old_c = bytearray(cur_c)
         for en, info in tbl_asar.items():
             zh = info['zh'] if isinstance(info, dict) else info
-            nb = en.encode('latin-1', 'replace')
+            nb = tas.key_bytes(en)
             b = zh.encode('utf-8')
             if len(b) > len(nb):
                 continue
@@ -373,14 +374,14 @@ def main():
         old_hash, old_blocks = sha(old_c), [sha(old_c[i:i + bs]) for i in range(0, len(old_c), bs)]
         integ['files'][f['path']] = {'hash': [old_hash, new_hash],
                                      'blocks': [old_blocks, new_blocks]}
-        # 原始 header = 当前 header 中把 hash/blocks 换回旧值（new -> old）
-        hdr_old = tas._replace_file_integrity(hdr_old, new_hash, old_hash,
-                                              new_blocks, old_blocks)
+        # 原始 header = 当前 header 中把该条目的 hash/blocks 换回旧值
+        updates[f['path']] = {'hash': old_hash, 'blocks': old_blocks}
+    hdr_old = tas.rewrite_integrity(hdr_cur, updates) if updates else hdr_cur
     # exe 记录：offset + [旧(原始 header 哈希), 新(当前 header 哈希)]
     exeb = open(exe_path, 'rb').read()
-    m = re.search(rb'\[\{"file":"resources\\\\app\.asar","alg":"SHA256","value":"([0-9a-f]{64})"\}\]', exeb)
-    assert m, 'exe 中未找到 asar integrity 记录'
-    integ['exe'] = {'offset': m.start(1),
+    ex_off = tas.find_exe_record(exeb)
+    assert ex_off is not None, 'exe 中未找到 app.asar 的 asar integrity 记录'
+    integ['exe'] = {'offset': ex_off,
                     'old': sha(hdr_old),
                     'new': sha(hdr_cur)}
     print('  integrity：文件 %d 个 | exe header 哈希 旧=%s... 新=%s...'

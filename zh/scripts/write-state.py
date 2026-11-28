@@ -120,35 +120,101 @@ def main():
 
     i18n = ctx['i18n']
     res = ctx['res']
+    asar_mode = ctx.get('asarMode', False)
+    asar_path = ctx.get('asarPath', '')
+    exe_path = ''
+    pkg = ctx.get('pkgPath', '')
+    if pkg:
+        exe_path = os.path.join(pkg, 'app', 'claude.exe')
+    # locale 候选路径：直写目录 + MSIX 虚拟化 LocalCache（5.x 实测 app 按
+    # main.log 提示把数据重定向到 Packages\...\LocalCache\{Roaming,Local}）。
+    la = os.environ.get('LOCALAPPDATA', '')
+    ra = os.environ.get('APPDATA', '')
+    cfg_paths = []
+    for root in (la, ra):
+        try:
+            for d in os.listdir(root):
+                if d.lower().startswith('claude'):
+                    cfg_paths.append(os.path.join(root, d, 'config.json'))
+        except OSError:
+            pass
+    pkgs_root = os.path.join(la, 'Packages')
+    try:
+        for pd in os.listdir(pkgs_root):
+            if not pd.lower().startswith('claude'):
+                continue
+            for sub in ('Local', 'Roaming'):
+                base = os.path.join(pkgs_root, pd, 'LocalCache', sub)
+                try:
+                    for d in os.listdir(base):
+                        if d.lower().startswith('claude'):
+                            cfg_paths.append(os.path.join(base, d, 'config.json'))
+                except OSError:
+                    pass
+    except OSError:
+        pass
     st = {
         'schema': 'claude-zh-selfheal/1',
         'locale': 'zh-Hans',
         'pkgPath': ctx.get('pkgPath', ''),
         'version': ctx.get('version', ''),
         'payload': payload_dir,
-        'configPath': os.path.join(os.environ.get('LOCALAPPDATA', ''),
-                                   'Claude-3p', 'config.json'),
+        'configPath': os.path.join(la, 'Claude-3p', 'config.json'),
+        'configPaths': cfg_paths,
+        'asarMode': asar_mode,
+        'asarPath': asar_path,
+        'exePath': exe_path,
     }
 
     ok = 0
     for key, rel, pay_name in PAYLOADS:
-        base = res if key == 'shellZh' else i18n
+        # asar 模式：shell 层在 app.asar 内，其余在 ion-dist.asar.unpacked 内
+        if asar_mode and key == 'shellZh':
+            base = os.path.join(res, 'app.asar.unpacked', 'resources', 'i18n')
+        else:
+            base = res if key == 'shellZh' else i18n
         src = os.path.join(base, rel)
+        dst = os.path.join(payload_dir, pay_name)
+        if asar_mode:
+            # 归档 repack 模式：payload 副本由安装脚本 [6/8] 在清理 unpacked 暂存前落盘；
+            # 这里仅在暂存文件尚在时补拷一次。不记 path/sha1（heal 走 repack 工具链，
+            # 避免 heal_json_file 与 repack 清理互相拉锯）。
+            if os.path.isfile(src):
+                shutil.copyfile(src, dst)
+            has = os.path.isfile(dst)
+            st[key] = {'path': None, 'sha1': None, 'payload': dst if has else None}
+            if has:
+                ok += 1
+            continue
         if not os.path.isfile(src):
             st[key] = {'path': src, 'sha1': None}
             continue
-        dst = os.path.join(payload_dir, pay_name)
         shutil.copyfile(src, dst)
         st[key] = {'path': src, 'sha1': sha1_file(src)}
         ok += 1
 
-    js_pairs = scan_js(ctx.get('v1', ''))
-    st['js'] = js_pairs
+    if asar_mode:
+        # asar 模式：JS 补丁物理 repack 进归档，基线记录 repack 工具链所需信息
+        up_dir = asar_path[:-len('.asar')] + '.asar.unpacked' if asar_path.lower().endswith('.asar') else asar_path + '.unpacked'
+        patch_log = os.path.join(up_dir, '.patch-log.json')
+        js_state = {'mode': 'asar-repack', 'patchLog': patch_log,
+                    'deployed': []}
+        if os.path.isfile(patch_log):
+            try:
+                with open(patch_log, 'r', encoding='utf-8') as f:
+                    js_state['deployed'] = json.load(f)
+            except (OSError, ValueError):
+                pass
+        st['js'] = js_state
+    else:
+        js_pairs = scan_js(ctx.get('v1', ''))
+        st['js'] = js_pairs
 
     out = os.path.join(zh_home, 'state.json')
     with open(out, 'w', encoding='utf-8') as f:
         json.dump(st, f, ensure_ascii=False, indent=2)
-    print('[state] 已写入 %s | 词表 %d 份, JS 补丁 %d 组' % (out, ok, len(js_pairs)))
+    print('[state] 已写入 %s | 词表 %d 份, JS 补丁 %s' %
+          (out, ok, 'asar-unpacked' if asar_mode else '%d 组' % len(st.get('js') or [])))
     return 0
 
 

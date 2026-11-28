@@ -45,11 +45,14 @@ else:
     if R is None:
         _wa = r'C:\Program Files\WindowsApps'
         _cands = []
-        for d in os.listdir(_wa):
-            if d.startswith('Claude_') and os.path.isfile(
-                    os.path.join(_wa, d, 'app', 'resources',
-                                 'ion-dist', 'i18n', 'en-US.json')):
-                _cands.append(os.path.join(_wa, d, 'app', 'resources'))
+        if os.path.isdir(_wa):
+            for d in os.listdir(_wa):
+                if not (d.startswith('Claude_') or d.startswith('AnthropicPBC.Claude_') or d.startswith('ClaudeZhDesktop_')):
+                    continue
+                res_cand = os.path.join(_wa, d, 'app', 'resources')
+                if (os.path.isfile(os.path.join(res_cand, 'ion-dist', 'i18n', 'en-US.json'))
+                        or os.path.isfile(os.path.join(res_cand, 'ion-dist.asar'))):
+                    _cands.append(res_cand)
         if _cands:
             R = max(_cands, key=os.path.getmtime)
 
@@ -79,9 +82,41 @@ bad_fe = [k for k in fe if k in ck and not CJK.search(str(ck[k]))]
 chk(not miss_fe, 'fe-key %d 条全部进入 custom-keys-zh.json' % len(fe),
     ('缺失 %d: %s' % (len(miss_fe), miss_fe[:5])) if miss_fe else '全部在')
 chk(not bad_fe, 'fe-key 条目均为中文', ('非中文 %s' % bad_fe[:5]) if bad_fe else '全部中文')
-miss_sv = [k for k, v in sv.items() if v.get('zh') not in {str(x) for x in so.values()}]
-chk(not miss_sv, 'shell-val %d 条译文已按值进入 shell-overlay-zh.json' % len(sv),
-    ('未命中 %d: %s' % (len(miss_sv), miss_sv[:5])) if miss_sv else '全部在')
+_sz_map, _se_map = {}, {}
+_bak_root = os.path.join(os.environ.get('USERPROFILE', ''), '.claude', 'zh', 'backup')
+if os.path.isdir(_bak_root):
+    for _v in sorted(os.listdir(_bak_root), reverse=True):
+        _p = os.path.join(_bak_root, _v, 'shell-zh-Hans.json')
+        if os.path.isfile(_p):
+            try:
+                _sz_map = json.load(open(_p, encoding='utf-8'))
+            except Exception:
+                pass
+            break
+if R and os.path.isfile(os.path.join(R, 'app.asar')):
+    try:
+        if not _sz_map:
+            _sz_map = _read_asar_json(os.path.join(R, 'app.asar'), 'resources/i18n/zh-Hans.json')
+        _se_map = _read_asar_json(os.path.join(R, 'app.asar'), 'resources/i18n/en-US.json')
+    except Exception:
+        pass
+_norm = lambda s: s.replace('’', "'").replace('‘', "'").replace('“', '"').replace('”', '"').strip()
+_se_by_norm = {}
+for _sk, _sen in _se_map.items():
+    if isinstance(_sen, str):
+        _se_by_norm.setdefault(_norm(_sen), []).append(_sk)
+miss_sv = []
+for _k, _v in sv.items():
+    _matched_keys = _se_by_norm.get(_norm(_k))
+    if not _matched_keys:
+        continue  # 当前版本已无此英文原句，允许不在 overlay 中占位
+    for _sk in _matched_keys:
+        _cov = so.get(_sk) if _sk in so else _sz_map.get(_sk, '')
+        if not CJK.search(str(_cov)):
+            miss_sv.append(_k)
+            break
+chk(not miss_sv, 'shell-val %d 条(现行版本命中部分)已有中文覆盖(overlay 或官方 shell)' % len(sv),
+    ('未命中 %d: %s' % (len(miss_sv), miss_sv[:5])) if miss_sv else '全部覆盖')
 
 print('\n[B] 产物规模与仓库计数交叉核对')
 chk(len(ck) >= len(fe), 'custom-keys-zh.json(%d) >= fe-key(%d)（含值映射衍生词条）' % (len(ck), len(fe)))
@@ -94,6 +129,22 @@ _zh_home = os.path.join(os.environ.get('USERPROFILE', ''), '.claude', 'zh')
 _zh_installed = (os.path.isfile(os.path.join(_zh_home, 'install-context.json'))
                  or os.path.isdir(_zh_home))
 
+def _read_asar_json(asar_path, rel_path):
+    import struct
+    with open(asar_path, 'rb') as f:
+        hdr_len_bytes = f.read(16)
+        js_len = struct.unpack('<I', hdr_len_bytes[12:16])[0]
+        hdr = json.loads(f.read(js_len).decode('utf-8'))
+        base = 16 + js_len + ((4 - (js_len % 4)) % 4)
+        node = hdr.get('files', {})
+        parts = rel_path.split('/')
+        for part in parts[:-1]:
+            node = node[part]['files']
+        entry = node[parts[-1]]
+        f.seek(base + int(entry['offset']))
+        return json.loads(f.read(int(entry['size'])).decode('utf-8'))
+
+
 if R and not _zh_installed:
     print('\n[C] 跳过（当前未安装汉化，部署目标不存在属预期）')
 elif R:
@@ -101,6 +152,7 @@ elif R:
     i18n = os.path.join(R, 'ion-dist', 'i18n')
     dep = os.path.join(i18n, 'zh-Hans.json')
     dyn_dep = os.path.join(i18n, 'dynamic', 'zh-Hans.json')
+    asar_file = os.path.join(R, 'ion-dist.asar')
     if os.path.exists(dep):
         zh = json.load(open(dep, encoding='utf-8'))
         en_us = json.load(open(os.path.join(i18n, 'en-US.json'), encoding='utf-8'))
@@ -129,6 +181,21 @@ elif R:
         dead = [k for k in fe if k not in en_us and k not in dyn_keys]
         print('        （清点）旧版本残留词条 %d 条：不存在于当前版本任何词表，'
               '不会部署，保留以备版本回退（formatjs key 跨版本稳定）' % len(dead))
+    elif os.path.isfile(asar_file):
+        slot_rel = 'i18n/id-ID.json' if 'ClaudeZhDesktop_' in R else 'i18n/zh-Hans.json'
+        try:
+            zh = _read_asar_json(asar_file, slot_rel)
+            en_us = _read_asar_json(asar_file, 'i18n/en-US.json')
+            miss_dep = [k for k in fe if k in en_us and k not in zh]
+            bad_dep = [k for k in fe if k in zh and not CJK.search(str(zh[k]))]
+            chk(not miss_dep, 'asar 内主词表(%s) fe-key 全部覆盖' % slot_rel,
+                ('缺失 %s' % miss_dep[:5]) if miss_dep else '全部在')
+            chk(not bad_dep, 'asar 内主词表 fe-key 对应值均为中文',
+                ('非中文 %s' % bad_dep[:5]) if bad_dep else '全部中文')
+            cjk_total = sum(1 for v in zh.values() if isinstance(v, str) and CJK.search(v))
+            print('        asar 部署主词表 %d 条，含中文 %d 条' % (len(zh), cjk_total))
+        except Exception as _e:
+            chk(False, 'asar 部署词表读取失败: %s' % _e)
     else:
         chk(False, '部署词表存在（当前未安装属正常，见判定）')
 else:

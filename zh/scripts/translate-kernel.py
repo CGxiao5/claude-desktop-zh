@@ -470,8 +470,11 @@ def load_translations():
 
 
 def find_kernel():
+    # 候选位置（取 mtime 最新）：
+    #   1) 旧版桌面自带： %LOCALAPPDATA%\Claude-3p\claude-code\<ver>\<hash>\claude.exe
+    #   2) 新版原生安装器： %USERPROFILE%\.local\bin\claude.exe（5.x 桌面版 Code 内核）
+    cands = []
     base = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Claude-3p', 'claude-code')
-    best = None
     if os.path.isdir(base):
         for ver in os.listdir(base):
             vd = os.path.join(base, ver)
@@ -480,9 +483,18 @@ def find_kernel():
             for h in os.listdir(vd):
                 p = os.path.join(vd, h, 'claude.exe')
                 if os.path.isfile(p):
-                    mt = os.path.getmtime(p)
-                    if best is None or mt > best[1]:
-                        best = (p, mt)
+                    cands.append(p)
+    p = os.path.join(os.environ.get('USERPROFILE', ''), '.local', 'bin', 'claude.exe')
+    if os.path.isfile(p):
+        cands.append(p)
+    best = None
+    for p in cands:
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            continue
+        if best is None or mt > best[1]:
+            best = (p, mt)
     return best[0] if best else None
 
 

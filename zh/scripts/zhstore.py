@@ -106,7 +106,7 @@ ORIGIN_RANK = {
 
 # 仓库约 4.3 MB，每份备份同体积。20 份会让项目目录无谓膨胀到 80 MB+，
 # 而备份仅用于「仓库损坏时回滚」，保留最近 5 份已足够（覆盖最近一次会话的多次写入）。
-MAX_BACKUPS = 5
+MAX_BACKUPS = 2
 
 
 # ---------------- 路径解析 ----------------
@@ -195,6 +195,7 @@ def _now():
 # ---------------- 内存状态 ----------------
 _DB = None          # 整个仓库 dict
 _LOADED_FROM = None  # 实际加载来源（用于损坏提示）
+_DIRTY = False      # 是否有未落盘的实质修改
 
 
 def _blank():
@@ -326,12 +327,14 @@ def upsert(ns, key, zh, en=None, origin='auto', force=False):
         bucket[key] = {'zh': zh, 'origin': origin, 'updated': _now()}
         if en and en != key:
             bucket[key]['en'] = en
+        globals()['_DIRTY'] = True
         return 'added'
 
     if cur.get('zh') == zh:
         if en and en != key and not cur.get('en'):
             cur['en'] = en
             cur['updated'] = _now()
+            globals()['_DIRTY'] = True
         return 'unchanged'
 
     old_rank = ORIGIN_RANK.get(cur.get('origin', 'seed'), 0)
@@ -341,6 +344,7 @@ def upsert(ns, key, zh, en=None, origin='auto', force=False):
         cur.setdefault('conflict', [])
         if isinstance(cur['conflict'], list) and len(cur['conflict']) < 5:
             cur['conflict'].append({'zh': zh, 'origin': origin, 'at': _now()})
+            globals()['_DIRTY'] = True
         return 'kept'
     # 同优先级：视为同一来源的人工演进，取最新，旧值留档便于回滚
 
@@ -350,6 +354,7 @@ def upsert(ns, key, zh, en=None, origin='auto', force=False):
     prev = cur.get('zh')
     if prev:
         bucket[key]['prev'] = prev
+    globals()['_DIRTY'] = True
     return 'updated'
 
 
@@ -382,11 +387,14 @@ def _rotate_backups():
             pass
 
 
-def save(silent=False):
-    """原子落盘。返回 (ok: bool, 备份路径 or None, 错误信息 or None)。"""
+def save(silent=False, force=False):
+    """原子落盘。无修改且文件已存在时跳过写盘与备份。返回 (ok, bak_path, err)。"""
+    global _DIRTY
     db = load()
-    db['updated'] = _now()
     p = store_path()
+    if not force and not _DIRTY and os.path.isfile(p):
+        return True, None, None
+    db['updated'] = _now()
     tmp = p + '.tmp'
     bak_path = None
     try:
@@ -440,6 +448,7 @@ def save(silent=False):
                 pass
         return False, bak_path, '校验失败已回滚: %s' % e
 
+    _DIRTY = False
     if not silent:
         print('[zhstore] 已保存 %s | %s'
               % (p, ', '.join('%s=%d' % (n, count(n)) for n in NAMESPACES)))

@@ -39,13 +39,36 @@ Write-Host '  Claude Desktop 简体中文汉化 - 卸载' -ForegroundColor Cyan
 Write-Host '============================================' -ForegroundColor Cyan
 Write-Host ''
 
-# ---------- 1. 枚举所有 Claude 版本目录 ----------
+# ---------- 1. 检测 Store 自签汉化包 (ClaudeZhDesktop) 与可写 Claude 目录 ----------
 Write-Step '[1/4] 检测 Claude Desktop 安装...'
-$pkgs = Get-ChildItem "$env:ProgramFiles\WindowsApps" -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -match '^Claude_\d+\.\d+\.\d+\.\d+_' -and (Test-Path (Join-Path $_.FullName 'app\resources\ion-dist\i18n\en-US.json')) } |
-  Sort-Object { [version]($_.Name -split '_')[1] }
-if (-not $pkgs) { Write-Bad '未找到 Claude 安装目录。'; exit 1 }
-foreach ($p in $pkgs) { Write-Ok ("检测到 Claude " + ($p.Name -split '_')[1]) }
+$zhStorePkgs = @(Get-AppxPackage -Name 'ClaudeZhDesktop' -ErrorAction SilentlyContinue)
+if ($zhStorePkgs.Count -eq 0) {
+  $zhStorePkgs = @(Get-AppxPackage -Name 'ClaudeZhDesktop' -AllUsers -ErrorAction SilentlyContinue)
+}
+$storeNames = @{}
+foreach ($sp in @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { $_.SignatureKind -eq 'Store' -or $_.Name -eq 'AnthropicPBC.Claude' })) {
+  if ($sp.InstallLocation) { $storeNames[(Split-Path $sp.InstallLocation -Leaf)] = $true }
+}
+$dirNameRe = '^(?:Claude|ClaudeZhDesktop|[A-Za-z0-9._-]+\.Claude)_(\d+\.\d+\.\d+\.\d+)_'
+function Ver-Of-ClaudeDir($path) {
+  $n = Split-Path $path -Leaf
+  if ($n -match $dirNameRe) { return [version]$Matches[1] }
+  return [version]'0.0'
+}
+$allDirs = Get-ChildItem "$env:ProgramFiles\WindowsApps" -Directory -Force -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -match $dirNameRe -and -not $storeNames.ContainsKey($_.Name) -and $_.Name -notlike 'ClaudeZhDesktop_*' }
+# 结构判定：解包目录需含 ion-dist\i18n\en-US.json；asar 打包需含 ion-dist.asar
+$pkgs = @()
+foreach ($d in $allDirs) {
+  $resD = Join-Path $d.FullName 'app\resources'
+  if ((Test-Path (Join-Path $resD 'ion-dist\i18n\en-US.json')) -or (Test-Path (Join-Path $resD 'ion-dist.asar'))) {
+    $pkgs += $d
+  }
+}
+$pkgs = @($pkgs | Sort-Object { Ver-Of-ClaudeDir $_.FullName })
+if (-not $pkgs -and $zhStorePkgs.Count -eq 0) { Write-Warn2 '未找到需要还原的可写 Claude 安装目录，将继续清理运行时与用户配置。' }
+foreach ($zp in $zhStorePkgs) { Write-Ok ("检测到 Store 自签汉化包: " + $zp.PackageFullName) }
+foreach ($p in $pkgs) { Write-Ok ("检测到 Claude " + (Ver-Of-ClaudeDir $p.FullName) + '  ' + $p.Name) }
 
 # ---------- 1b. 自动退出正在运行的 Claude ----------
 # 实测：Claude 运行时会占用并自修复其资源文件，还原会被静默覆盖，
@@ -72,14 +95,34 @@ if ($claudeProcs.Count -gt 0) {
   else { Write-Warn2 ('仍有 ' + $left + ' 个 Claude 进程未能退出，还原可能失败') }
 }
 
-# ---------- 2. 逐版本还原 ----------
+# ---------- 2. 卸载 Store 自签汉化包 / 逐版本还原非 Store 安装 ----------
+foreach ($zp in $zhStorePkgs) {
+  Write-Step ("[2] 卸载 Store 自签汉化包 " + $zp.PackageFullName + " ...")
+  try {
+    Remove-AppxPackage -Package $zp.PackageFullName -ErrorAction Stop
+    Write-Ok ('已移除自签汉化包 ' + $zp.PackageFullName + '（官方 Store 版未受影响）')
+  } catch {
+    Write-Bad ('卸载 ClaudeZhDesktop 失败: ' + $_.Exception.Message)
+  }
+}
+
 $latin = [Text.Encoding]::GetEncoding(28591)
+$asarTool = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\asar_patch_wl.js'
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
 foreach ($pkg in $pkgs) {
   $version = ($pkg.Name -split '_')[1]
   Write-Step ("[2] 清理 Claude $version ...")
   $res  = Join-Path $pkg.FullName 'app\resources'
-  $i18n = Join-Path $res 'ion-dist\i18n'
-  $v1   = Join-Path $res 'ion-dist\assets\v1'
+  $asarPath = Join-Path $res 'ion-dist.asar'
+  if (Test-Path $asarPath) {
+    $asarMode = $true
+    $i18n = Join-Path $res 'ion-dist.asar.unpacked\i18n'
+    $v1   = $null
+  } else {
+    $asarMode = $false
+    $i18n = Join-Path $res 'ion-dist\i18n'
+    $v1   = Join-Path $res 'ion-dist\assets\v1'
+  }
   # 备份目录（v2.7 统一到 %USERPROFILE%\.claude\zh；兼容回退旧 %LOCALAPPDATA% 位置，
   # 以便还原旧版本安装留下的备份）
   $bak  = Join-Path $env:USERPROFILE ('.claude\zh\backup\' + $version)
@@ -87,43 +130,84 @@ foreach ($pkg in $pkgs) {
     $bak = Join-Path $env:LOCALAPPDATA ('claude-zh-hans\backup\' + $version)
   }
 
-  # 2a. 还原被补丁的 JS 文件
-  if (Test-Path $bak) {
-    foreach ($b in (Get-ChildItem $bak -Filter '*.js' -ErrorAction SilentlyContinue)) {
-      $target = Join-Path $v1 $b.Name
-      if (-not (Test-Path $target)) { Write-Warn2 ("目标文件已不存在（Claude 可能已更新）: " + $b.Name); continue }
-      try { takeown /f $target /a 2>&1 | Out-Null } catch { }
-      try { icacls $target /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
-      Copy-Item $b.FullName $target -Force
-      Write-Ok ("已还原 " + $b.Name)
-      $aclFile = Join-Path (Join-Path $bak 'acl') ($b.Name + '.acl')
-      if (Test-Path $aclFile) {
-        Push-Location $v1
-        try { icacls $v1 /restore $aclFile 2>&1 | Out-Null } catch { }
-        Pop-Location
+  if ($asarMode) {
+    # asar 模式还原：
+    #   1) ion-dist.asar —— repack restore：备份 header + 数据区截断 → 逐字节原始
+    #   2) 删除 unpacked 暂存目录（补丁时代产物，正常安装后已清理，此处兜底）
+    #   3) app.asar 的 repack restore 在 3f（技能补丁还原之后）执行
+    $repackTool = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\asar_repack.js'
+    $exePathU = Join-Path (Split-Path $res -Parent) 'claude.exe'
+    if ($nodeExe -and (Test-Path $repackTool) -and (Test-Path $asarPath)) {
+      try { takeown /f $asarPath /a 2>&1 | Out-Null } catch { }
+      try { icacls $asarPath /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+      if (Test-Path $exePathU) {
+        try { takeown /f $exePathU /a 2>&1 | Out-Null } catch { }
+        try { icacls $exePathU /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
       }
-      # 尽量把所有权还给 TrustedInstaller（失败不影响功能）
-      try { icacls $target /setowner 'NT SERVICE\TrustedInstaller' 2>&1 | Out-Null } catch { }
+      $um = & $nodeExe $repackTool restore $asarPath $exePathU 2>&1
+      $umText = ($um -join "`n")
+      if ($umText -match 'RESTORE_DONE') { Write-Ok 'ion-dist.asar 已逐字节还原（integrity 记录复位）' }
+      elseif ($umText -match 'RESTORE_SKIP') { Write-Ok 'ion-dist.asar 无 repack 备份（本就是原始状态）' }
+      else { Write-Warn2 ('ion-dist.asar 还原异常: ' + $umText) }
+    }
+    $upDirDel = $asarPath -replace '\.asar$', '.asar.unpacked'
+    if (Test-Path $upDirDel) {
+      try { takeown /f $upDirDel /a 2>&1 | Out-Null } catch { }
+      try { icacls $upDirDel /grant 'Administrators:(OI)(CI)(F)' 2>&1 | Out-Null } catch { }
+      Remove-Item $upDirDel -Recurse -Force -ErrorAction SilentlyContinue
+      Write-Ok '已删除 unpacked 暂存目录'
     }
   } else {
-    Write-Warn2 ("未找到备份目录（该版本未被本工具补丁过或备份缺失）: " + $bak)
+    # 2a. 还原被补丁的 JS 文件
+    if (Test-Path $bak) {
+      foreach ($b in (Get-ChildItem $bak -Filter '*.js' -ErrorAction SilentlyContinue)) {
+        $target = Join-Path $v1 $b.Name
+        if (-not (Test-Path $target)) { Write-Warn2 ("目标文件已不存在（Claude 可能已更新）: " + $b.Name); continue }
+        try { takeown /f $target /a 2>&1 | Out-Null } catch { }
+        try { icacls $target /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+        Copy-Item $b.FullName $target -Force
+        Write-Ok ("已还原 " + $b.Name)
+        $aclFile = Join-Path (Join-Path $bak 'acl') ($b.Name + '.acl')
+        if (Test-Path $aclFile) {
+          Push-Location $v1
+          try { icacls $v1 /restore $aclFile 2>&1 | Out-Null } catch { }
+          Pop-Location
+        }
+        # 尽量把所有权还给 TrustedInstaller（失败不影响功能）
+        try { icacls $target /setowner 'NT SERVICE\TrustedInstaller' 2>&1 | Out-Null } catch { }
+      }
+    } else {
+      Write-Warn2 ("未找到备份目录（该版本未被本工具补丁过或备份缺失）: " + $bak)
+    }
   }
 
   # 2b. 还原 shell 层官方词表
-  $shellBakFile = Join-Path $bak 'shell-zh-Hans.json'
-  $shellTarget  = Join-Path $res 'zh-Hans.json'
-  if (Test-Path $shellBakFile) {
-    try { takeown /f $shellTarget /a 2>&1 | Out-Null } catch { }
-    try { icacls $shellTarget /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
-    Copy-Item $shellBakFile $shellTarget -Force
-    $shellAcl = Join-Path (Join-Path $bak 'acl') 'shell-zh-Hans.json.acl'
-    if (Test-Path $shellAcl) {
-      Push-Location $res
-      try { icacls $res /restore $shellAcl 2>&1 | Out-Null } catch { }
-      Pop-Location
+  if ($asarMode) {
+    # shell 层在 app.asar.unpacked，asar 本体未改，删除 unpacked 覆盖文件即还原
+    $appUp = $appAsarUnpacked = Join-Path $res 'app.asar.unpacked'
+    $shellTarget = Join-Path $appUp 'resources\i18n\zh-Hans.json'
+    if (Test-Path $shellTarget) {
+      try { takeown /f $shellTarget /a 2>&1 | Out-Null } catch { }
+      try { icacls $shellTarget /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+      [IO.File]::Delete($shellTarget)
+      Write-Ok '已删除 app.asar.unpacked\resources\i18n\zh-Hans.json（shell 层覆盖，asar 本体未改）'
+    } else { Write-Ok '本就无 shell 层 unpacked 覆盖' }
+  } else {
+    $shellBakFile = Join-Path $bak 'shell-zh-Hans.json'
+    $shellTarget  = Join-Path $res 'zh-Hans.json'
+    if (Test-Path $shellBakFile) {
+      try { takeown /f $shellTarget /a 2>&1 | Out-Null } catch { }
+      try { icacls $shellTarget /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+      Copy-Item $shellBakFile $shellTarget -Force
+      $shellAcl = Join-Path (Join-Path $bak 'acl') 'shell-zh-Hans.json.acl'
+      if (Test-Path $shellAcl) {
+        Push-Location $res
+        try { icacls $res /restore $shellAcl 2>&1 | Out-Null } catch { }
+        Pop-Location
+      }
+      try { icacls $shellTarget /setowner 'NT SERVICE\TrustedInstaller' 2>&1 | Out-Null } catch { }
+      Write-Ok '已还原 resources\zh-Hans.json（shell 层官方词表）'
     }
-    try { icacls $shellTarget /setowner 'NT SERVICE\TrustedInstaller' 2>&1 | Out-Null } catch { }
-    Write-Ok '已还原 resources\zh-Hans.json（shell 层官方词表）'
   }
 
   # 2c. 删除渲染层词表
@@ -140,14 +224,32 @@ foreach ($pkg in $pkgs) {
 
 # ---------- 3. 恢复 locale ----------
 Write-Step '[3/4] 恢复 locale = en-US...'
-$configs = Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -like 'Claude*' } |
-  ForEach-Object { Join-Path $_.FullName 'config.json' } |
-  Where-Object { Test-Path $_ }
+# 候选路径与安装脚本一致：直写目录 + MSIX LocalCache 虚拟化目录
+$cfgCandidates = @()
+foreach ($root in @($env:LOCALAPPDATA, $env:APPDATA)) {
+  $cfgCandidates += @(Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'Claude*' } |
+    ForEach-Object { Join-Path $_.FullName 'config.json' })
+}
+foreach ($pk in @(Get-ChildItem "$env:LOCALAPPDATA\Packages" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'Claude_*' -or $_.Name -like 'ClaudeZhDesktop_*' })) {
+  foreach ($sub in @('Local', 'Roaming')) {
+    $cfgCandidates += @(Get-ChildItem (Join-Path $pk.FullName "LocalCache\$sub") -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like 'Claude*' } |
+      ForEach-Object { Join-Path $_.FullName 'config.json' })
+  }
+}
+$cfgCandidates = $cfgCandidates | Where-Object { $_ }
 $cfgHit = 0
-foreach ($cfg in $configs) {
+foreach ($cfg in @($cfgCandidates | Where-Object { Test-Path $_ })) {
   $txt = [IO.File]::ReadAllText($cfg, [Text.Encoding]::UTF8)
-  if ($txt -match '"locale"\s*:\s*"zh-Hans"') {
+  if ($txt.Trim() -eq '{"locale":"zh-Hans"}' -or $txt.Trim() -eq '{"locale":"id-ID"}') {
+    # 安装时预建的最小配置：直接删除，应用下次启动自行重建
+    [IO.File]::Delete($cfg)
+    Write-Ok ("已删除预建的 config.json  ->  " + $cfg)
+    $cfgHit++
+    continue
+  }
+  if ($txt -match '"locale"\s*:\s*"(?:zh-Hans|id-ID)"') {
     $txt2 = $txt -replace '("locale"\s*:\s*")[^"]*(")', '${1}en-US${2}'
     [IO.File]::WriteAllText($cfg, $txt2, (New-Object Text.UTF8Encoding($false)))
     Write-Ok ("locale = en-US  ->  " + $cfg)
@@ -231,12 +333,30 @@ foreach ($sc in @('claude-zh-heal.cmd', 'claude-zh-skills-watch.cmd')) {
   $fp = Join-Path $startupDir $sc
   if (Test-Path $fp) { [IO.File]::Delete($fp); $hadStartup = $true }
 }
-# 移除 v3.0 桌面快捷方式「Claude 中文版」
-$lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Claude 中文版.lnk'
+# 移除桌面快捷方式「Claude 中文版.lnk」，若备份过原「Claude.lnk」则还原
+$deskDirU = [Environment]::GetFolderPath('Desktop')
+$lnkPath = Join-Path $deskDirU 'Claude 中文版.lnk'
 $hadLnk = Test-Path $lnkPath
 if ($hadLnk) { Remove-Item $lnkPath -Force -ErrorAction SilentlyContinue }
+$origDeskLnk = Join-Path $deskDirU 'Claude.lnk'
+$lnkBakU = Join-Path $env:USERPROFILE '.claude\zh\backup\Claude.lnk.bak'
+if (Test-Path $lnkBakU) {
+  Copy-Item $lnkBakU $origDeskLnk -Force -ErrorAction SilentlyContinue
+  Remove-Item $lnkBakU -Force -ErrorAction SilentlyContinue
+  $hadLnk = $true
+} elseif (Test-Path $origDeskLnk) {
+  try {
+    $rawLnkU = [System.IO.File]::ReadAllBytes($origDeskLnk)
+    $u16U = [System.Text.Encoding]::Unicode.GetString($rawLnkU)
+    $u8U  = [System.Text.Encoding]::ASCII.GetString($rawLnkU)
+    if ($u16U -match 'ClaudeZhDesktop' -or $u8U -match 'ClaudeZhDesktop') {
+      Remove-Item $origDeskLnk -Force -ErrorAction SilentlyContinue
+      $hadLnk = $true
+    }
+  } catch { }
+}
 if ($hadWatch -or $hadStartup -or $hadLnk) {
-  Write-Ok '已停止旧版自愈进程，移除登录自检与「Claude 中文版」快捷方式'
+  Write-Ok '已停止旧版自愈进程，移除登录自检并还原桌面快捷方式'
 }
 $zhHome = Join-Path $env:USERPROFILE '.claude\zh'
 # 还原补丁用的解释器：内置运行时优先，其次系统 Python
@@ -276,11 +396,45 @@ if (Test-Path $asarLog) {
   if ((Test-Path $asarSrc) -and $pyExe) {
     try {
       & $pyExe $asarSrc --restore
-      Write-Ok '已还原 app.asar 技能描述补丁'
+      # 原生命令非零退出不会进 catch，必须显式判定，否则失败会被报成已还原
+      if ($LASTEXITCODE -eq 0) {
+        Write-Ok '已还原 app.asar 技能描述补丁'
+      } else {
+        Write-Warn2 ('app.asar 技能描述补丁还原失败（退出码 ' + $LASTEXITCODE +
+                     '），后续 repack 还原仍会逐字节复位')
+      }
     } catch { Write-Warn2 ('app.asar 技能描述补丁还原失败: ' + $_.Exception.Message) }
+    $global:LASTEXITCODE = 0
   } else {
     Write-Warn2 '未找到 python 或 translate-asar-source.py，app.asar 补丁未还原'
   }
+}
+
+# ---------- 3e-1b. app.asar shell repack 还原（asar 模式，技能补丁还原之后） ----------
+# repack restore 是字节级最终还原：备份 header + 数据区截断 + exe 记录复位。
+$repackToolU = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\asar_repack.js'
+foreach ($pkg in $pkgs) {
+  $resP = Join-Path $pkg.FullName 'app\resources'
+  $appA = Join-Path $resP 'app.asar'
+  $exeP = Join-Path (Split-Path $resP -Parent) 'claude.exe'
+  if (-not (Test-Path $appA) -or -not $nodeExe -or -not (Test-Path $repackToolU)) { continue }
+  $bdirP = Join-Path $resP '.claude-zh-backup'
+  if (-not (Test-Path (Join-Path $bdirP 'app.asar.header.pristine.bin'))) { continue }
+  try { takeown /f $appA /a 2>&1 | Out-Null } catch { }
+  try { icacls $appA /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+  if (Test-Path $exeP) {
+    try { takeown /f $exeP /a 2>&1 | Out-Null } catch { }
+    try { icacls $exeP /grant 'Administrators:(F)' 2>&1 | Out-Null } catch { }
+  }
+  $ru = & $nodeExe $repackToolU restore $appA $exeP 2>&1
+  $ruText = ($ru -join "`n")
+  if ($ruText -match 'RESTORE_DONE') { Write-Ok ("已逐字节还原 app.asar（" + $pkg.Name + "）") }
+  else { Write-Warn2 ('app.asar repack 还原异常: ' + $ruText) }
+}
+# 全部还原完成后清理备份目录
+foreach ($pkg in $pkgs) {
+  $bd = Join-Path (Join-Path $pkg.FullName 'app\resources') '.claude-zh-backup'
+  if (Test-Path $bd) { Remove-Item $bd -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ---------- 3e-2. 还原免登录网关配置（apply-gateway-config.py --restore） ----------
@@ -291,9 +445,25 @@ if ((Test-Path $gwScript) -and $pyExe -and (Test-Path (Join-Path $zhHome 'instal
   try { & $pyExe $gwScript --restore } catch { Write-Warn2 ('网关配置还原失败: ' + $_.Exception.Message) }
 }
 
-$skillsBase = Join-Path $env:LOCALAPPDATA 'Claude-3p\local-agent-mode-sessions\skills-plugin'
-if (Test-Path $skillsBase) {
-  $restoredSkills = 0
+$restoredSkills = 0
+$extSkillsBak = Join-Path $zhHome 'backup\skills-plugin'
+foreach ($skillsBase in @(
+  (Join-Path $env:LOCALAPPDATA 'Claude-3p\local-agent-mode-sessions\skills-plugin'),
+  (Join-Path $env:APPDATA 'Claude\local-agent-mode-sessions\skills-plugin')
+)) {
+  if (-not (Test-Path $skillsBase)) { continue }
+  if (Test-Path $extSkillsBak) {
+    foreach ($bakFile in (Get-ChildItem $extSkillsBak -Recurse -Filter '*.bak' -ErrorAction SilentlyContinue)) {
+      $rel = $bakFile.FullName.Substring($extSkillsBak.Length).TrimStart('\') -replace '\.bak$', ''
+      $orig = Join-Path $skillsBase $rel
+      if (Test-Path (Split-Path $orig -Parent)) {
+        try {
+          Copy-Item $bakFile.FullName $orig -Force
+          $restoredSkills++
+        } catch { Write-Warn2 ('技能文件还原失败: ' + $orig) }
+      }
+    }
+  }
   foreach ($bakFile in (Get-ChildItem $skillsBase -Recurse -Filter '*.zh-bak' -ErrorAction SilentlyContinue)) {
     $orig = $bakFile.FullName -replace '\.zh-bak$',''
     try {
@@ -302,9 +472,9 @@ if (Test-Path $skillsBase) {
       $restoredSkills++
     } catch { Write-Warn2 ('技能文件还原失败: ' + $orig) }
   }
-  if ($restoredSkills -gt 0) { Write-Ok ("已还原技能描述英文原文（" + $restoredSkills + " 个文件）") }
-  else { Write-Ok '技能描述无需还原' }
 }
+if ($restoredSkills -gt 0) { Write-Ok ("已还原技能描述英文原文（" + $restoredSkills + " 个文件）") }
+else { Write-Ok '技能描述无需还原' }
 
 # ---------- 3f. 清理用户目录 .claude\zh（先归档后删除） ----------
 # 上面各还原步骤已按 .claude\zh\backup 中的日志/备份完成还原，本目录使命结束。
@@ -319,10 +489,15 @@ if (Test-Path $zhHome) {
   if ($restorePending) {
     Write-Warn2 '检测到还原日志仍存在（内核/asar 还原未执行成功），.claude\zh 暂不删除以防不可恢复'
   } else {
+    # 先移除历史构建遗留的大型中间文件，避免归档 zip 膨胀或超限失败
+    foreach ($heavy in @('package-src', 'claude-zh.msix', 'python')) {
+      $hp = Join-Path $zhHome $heavy
+      if (Test-Path $hp) { Remove-Item $hp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     try {
       $ts = Get-Date -Format 'yyyyMMddTHHmmss'
       $zipPath = Join-Path $env:TEMP ("claude-zh-uninstall-" + $ts + ".zip")
-      if (Get-Command Compress-Archive -ErrorAction SilentlyContinue) {
+      if ((Get-Command Compress-Archive -ErrorAction SilentlyContinue) -and @(Get-ChildItem $zhHome -Force -ErrorAction SilentlyContinue).Count -gt 0) {
         Compress-Archive -Path (Join-Path $zhHome '*') -DestinationPath $zipPath -Force
         Write-Ok ('已归档到: ' + $zipPath)
       }
@@ -357,15 +532,40 @@ Write-Step '[4/4] 卸载后校验...'
 $dirty = $false
 foreach ($pkg in $pkgs) {
   $ver  = ($pkg.Name -split '_')[1]
-  $i18n = Join-Path (Join-Path $pkg.FullName 'app\resources') 'ion-dist\i18n'
-  $v1   = Join-Path (Join-Path $pkg.FullName 'app\resources') 'ion-dist\assets\v1'
-  if (Test-Path (Join-Path $i18n 'zh-Hans.json')) { Write-Bad ("[$ver] zh-Hans.json 仍存在"); $dirty = $true }
-  $hasZh = $false
-  foreach ($f in (Get-ChildItem $v1 -Filter '*.js' -ErrorAction SilentlyContinue)) {
-    $s = $latin.GetString([IO.File]::ReadAllBytes($f.FullName))
-    if ($s.Contains('"en-US","zh-Hans","de-DE"')) { $hasZh = $true; break }
+  $resP = Join-Path $pkg.FullName 'app\resources'
+  $asarPath = Join-Path $resP 'ion-dist.asar'
+  if (Test-Path $asarPath) {
+    # asar 模式：检查 unpacked 内残留
+    $upI18n = Join-Path $resP 'ion-dist.asar.unpacked\i18n'
+    if (Test-Path (Join-Path $upI18n 'zh-Hans.json')) { Write-Bad ("[$ver] asar.unpacked zh-Hans.json 仍存在"); $dirty = $true }
+    if (Test-Path (Join-Path $upI18n 'dynamic\zh-Hans.json')) { Write-Bad ("[$ver] asar.unpacked dynamic zh-Hans.json 仍存在"); $dirty = $true }
+    $upDir = $asarPath -replace '\.asar$', '.asar.unpacked'
+    if (Test-Path (Join-Path $upDir '.patch-log.json')) { Write-Bad ("[$ver] asar 白名单补丁日志仍存在"); $dirty = $true }
+    # header 残留检查：原始 ion-dist.asar header 不含 zh-Hans.json 键
+    if (Test-Path $asarPath) {
+      $fsx = [IO.File]::OpenRead($asarPath)
+      $bh = New-Object byte[] 16
+      [void]$fsx.Read($bh, 0, 16)
+      $jsL = [BitConverter]::ToUInt32($bh, 12)
+      $bj = New-Object byte[] ([Math]::Min($jsL, 4000000))
+      [void]$fsx.Read($bj, 0, $bj.Length)
+      $fsx.Close()
+      $htxt = [Text.Encoding]::UTF8.GetString($bj)
+      if ($htxt.Contains('"zh-Hans.json"')) { Write-Bad ("[$ver] asar header 仍含 zh-Hans 条目（unmark 未完成）"); $dirty = $true }
+    }
+  } else {
+    $i18n = Join-Path $resP 'ion-dist\i18n'
+    $v1   = Join-Path $resP 'ion-dist\assets\v1'
+    if (Test-Path (Join-Path $i18n 'zh-Hans.json')) { Write-Bad ("[$ver] zh-Hans.json 仍存在"); $dirty = $true }
+    $hasZh = $false
+    if (Test-Path $v1) {
+      foreach ($f in (Get-ChildItem $v1 -Filter '*.js' -ErrorAction SilentlyContinue)) {
+        $s = $latin.GetString([IO.File]::ReadAllBytes($f.FullName))
+        if ($s.Contains('"en-US","zh-Hans","de-DE"')) { $hasZh = $true; break }
+      }
+    }
+    if ($hasZh) { Write-Bad ("[$ver] 白名单补丁仍存在（可能被 Claude 更新覆盖过备份，请重新安装后再卸载）"); $dirty = $true }
   }
-  if ($hasZh) { Write-Bad ("[$ver] 白名单补丁仍存在（可能被 Claude 更新覆盖过备份，请重新安装后再卸载）"); $dirty = $true }
 }
 if (-not $dirty) { Write-Ok '所有汉化内容已清除' }
 

@@ -19,14 +19,36 @@ def _detect_res():
         return None
     best = None
     for d in os.listdir(base):
-        if not d.startswith('Claude_'):
+        if not (d.startswith('Claude_') or d.startswith('AnthropicPBC.Claude_') or d.startswith('ClaudeZhDesktop_')):
             continue
         p = os.path.join(base, d, 'app', 'resources')
-        if os.path.isfile(os.path.join(p, 'ion-dist', 'i18n', 'en-US.json')):
-            m = os.path.getmtime(os.path.join(p, 'ion-dist', 'i18n', 'en-US.json'))
+        probe = os.path.join(p, 'ion-dist', 'i18n', 'en-US.json')
+        if not os.path.isfile(probe):
+            probe = os.path.join(p, 'ion-dist.asar')
+        if os.path.isfile(probe):
+            m = os.path.getmtime(probe)
             if best is None or m > best[0]:
                 best = (m, p)
     return best[1] if best else None
+
+
+def _extract_from_asar(asar_path, rel_path):
+    """直接从 asar 归档读取指定 JSON 文件（不依赖外部 node）。"""
+    import struct
+    with open(asar_path, 'rb') as f:
+        hdr_len_bytes = f.read(16)
+        if len(hdr_len_bytes) < 16:
+            raise ValueError('asar 过小: ' + asar_path)
+        js_len = struct.unpack('<I', hdr_len_bytes[12:16])[0]
+        hdr = json.loads(f.read(js_len).decode('utf-8'))
+        base = 16 + js_len + ((4 - (js_len % 4)) % 4)
+        node = hdr.get('files', {})
+        parts = rel_path.split('/')
+        for part in parts[:-1]:
+            node = node[part]['files']
+        entry = node[parts[-1]]
+        f.seek(base + int(entry['offset']))
+        return json.loads(f.read(int(entry['size'])).decode('utf-8'))
 R = None
 if '--res' in sys.argv:
     _ri = sys.argv.index('--res')
@@ -54,10 +76,20 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 import zhstore
 
-FE  = json.load(open(R + r'\ion-dist\i18n\en-US.json', encoding='utf-8'))
-SE  = json.load(open(R + r'\en-US.json', encoding='utf-8'))
-import os as _os
-SZ  = json.load(open(_bak if (_bak and _os.path.exists(_bak)) else R + r'\zh-Hans.json', encoding='utf-8'))
+_ion_asar = os.path.join(R, 'ion-dist.asar')
+_app_asar = os.path.join(R, 'app.asar')
+if os.path.isfile(os.path.join(R, 'ion-dist', 'i18n', 'en-US.json')):
+    FE  = json.load(open(R + r'\ion-dist\i18n\en-US.json', encoding='utf-8'))
+    SE  = json.load(open(R + r'\en-US.json', encoding='utf-8'))
+    SZ  = json.load(open(_bak if (_bak and os.path.exists(_bak)) else R + r'\zh-Hans.json', encoding='utf-8'))
+    DYN_EN_DATA = json.load(open(R + r'\ion-dist\i18n\dynamic\en-US.json', encoding='utf-8'))
+elif os.path.isfile(_ion_asar) and os.path.isfile(_app_asar):
+    FE  = _extract_from_asar(_ion_asar, 'i18n/en-US.json')
+    DYN_EN_DATA = _extract_from_asar(_ion_asar, 'i18n/dynamic/en-US.json')
+    SE  = _extract_from_asar(_app_asar, 'resources/i18n/en-US.json')
+    SZ  = json.load(open(_bak, encoding='utf-8')) if (_bak and os.path.exists(_bak)) else _extract_from_asar(_app_asar, 'resources/i18n/zh-Hans.json')
+else:
+    raise SystemExit('未在 %s 找到可用的 en-US.json 或 asar 归档' % R)
 LDK = json.load(open(D + r'\frontend-zh-CN.json', encoding='utf-8'))
 LDE = json.load(open(D + r'\desktop-zh-CN.json', encoding='utf-8'))
 OV  = json.load(open(D + r'\custom-overlay-zh.json', encoding='utf-8'))
@@ -166,7 +198,7 @@ for k in ['+MH0VdRCHz', 'h2vipunVVd', 'WTrOy36sdu']:
 # 历史上安装直接用 ldk 的 dynamic-zh-CN.json，导致仓库里 27 条人工修订被旧值
 # 覆盖、3 条 ldk 假覆盖（值仍是英文）照常部署。此处从仓库筛出 dynamic key
 # 生成 overlay，安装时叠加在 ldk 之上（overlay 优先），仓库恢复唯一真相源。
-DYN_EN = json.load(open(R + r'\ion-dist\i18n\dynamic\en-US.json', encoding='utf-8'))
+DYN_EN = DYN_EN_DATA
 dyn_add = {}
 for k, en in DYN_EN.items():
     zh = custom.get(k)
@@ -175,7 +207,6 @@ for k, en in DYN_EN.items():
 print('dynamic overlay: 仓库命中 %d / %d（叠加于 ldk 之上）' % (len(dyn_add), len(DYN_EN)))
 
 # ---------- 5. 输出 ----------
-os.makedirs(T + r'\out', exist_ok=True)
 json.dump(fe_add, open(D + r'\custom-keys-zh.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
 json.dump(shell_add, open(D + r'\shell-overlay-zh.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
 json.dump(dyn_add, open(D + r'\dynamic-overlay-zh.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
@@ -210,5 +241,4 @@ for k, en in SE.items():
         if isinstance(en, str) and len(en) > 1 and any(c.isalpha() for c in en) and not en.startswith('{'):
             remain.append(en)
 print('shell 仍未覆盖（去占位/单字符后）:', len(remain))
-json.dump(sorted(set(remain)), open(T + r'\shell_remaining.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
 for s in sorted(set(remain))[:25]: print('   -', s[:90])

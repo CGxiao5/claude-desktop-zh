@@ -99,7 +99,7 @@ echo    Claude Desktop 简体中文汉化 —— 管理工具
 echo  ==========================================================
 echo.
 echo    当前状态   汉化: !ZHSTAT!
-echo              服务: !SVCSTAT!
+if defined SVCSTAT echo              服务: !SVCSTAT!
 echo.
 echo  ----------------------------------------------------------
 echo     1   安装 Claude 汉化
@@ -150,54 +150,31 @@ REM ============================================================================
 cls
 echo.
 echo  ==========================================================
-echo   [1] 安装 Claude 汉化
+echo   [1] 安装 Claude 汉化（自动退出运行中的 Claude）
 echo  ==========================================================
 echo.
-echo   将要执行：
-echo     - 部署中文词表（渲染层 / shell 层 / dynamic 三份）
-echo     - 补丁 4 个 JS 语言白名单与 app.asar 技能描述
-echo     - 汉化 Claude Code 内核命令描述
-echo     - 设置界面语言 locale = zh-Hans
-echo     - 部署内置 Python 运行环境（随汉化包携带，离线，不依赖系统 Python）
-echo     - 注册并启动 Windows 服务 Claude_zh（维持汉化，开机自启）
-echo     - （可选）检测到包内 gateway.json 时，写入免登录网关配置（官方 3P 模式）
-echo.
-echo   注意：安装过程会自动退出正在运行的 Claude。
-echo.
-pause
-echo.
-echo  ----------------------------------------------------------
-REM ---- 内置 Python 运行环境检测（离线随包携带；缺失只提示，不联网下载）----
 set "ZH_PY_SRC=%~dp0zh\python\python.exe"
 set "ZH_PY=%USERPROFILE%\.claude\zh\python\python.exe"
-if exist "%ZH_PY_SRC%" (
-  echo  [检测] 汉化包内置 Python 运行环境：存在，将随安装部署到 .claude\zh\python
-) else (
-  echo  [警告] 汉化包缺少内置 Python 运行环境：%ZH_PY_SRC%
-  echo         汉化本体仍会正常安装，但守护服务无法注册（Claude 更新后不会自动恢复）。
-  echo         请使用完整汉化包重新安装 —— 本程序不会联网下载 Python。
+if not exist "%ZH_PY_SRC%" (
+  echo  [警告] 缺少内置 Python：%ZH_PY_SRC%（将跳过守护服务，不会联网下载）
   echo.
-  pause
 )
-echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0zh\scripts\install-zh.ps1"
 set "RC=!errorlevel!"
 echo  ----------------------------------------------------------
 echo.
 if "!RC!"=="0" (
-  echo  [完成] 汉化安装成功。
-  echo.
-  echo   请重新启动 Claude（正常从桌面图标或开始菜单启动即可，无需特殊方式）。
-  echo   服务 Claude_zh 已随开机自启，Claude 更新后会自动恢复中文。
-  if exist "%ZH_PY%" (
-    echo  [检测] 内置 Python 运行环境已就位：%ZH_PY%
+  set "IS_STORE_MSIX=0"
+  if exist "%ZH%\install-context.json" (
+    findstr /C:"store-msix" "%ZH%\install-context.json" >nul 2>&1 && set "IS_STORE_MSIX=1"
+  )
+  if "!IS_STORE_MSIX!"=="1" (
+    echo  [完成] 汉化安装成功，请双击桌面「Claude」启动中文版。
   ) else (
-    echo  [警告] 内置 Python 运行环境未部署：%ZH_PY%
-    echo         守护服务不可用，请重新运行安装（不会联网下载）。
+    echo  [完成] 汉化安装成功，请重新启动 Claude（已启用开机自启守护）。
   )
 ) else (
-  echo  [失败] 安装未成功，退出码 !RC!。
-  echo         请查看上方输出定位问题，或参考 README.md 的常见问题排查。
+  echo  [失败] 安装未成功，退出码 !RC!。请查看上方输出排查。
 )
 echo.
 pause
@@ -271,7 +248,7 @@ set /a CNT_REG=0
 echo  --[A] 应用包 / 安装目录--
 for /f "usebackq delims=" %%D in (`
   powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-   "$r=@(); $p=@(Get-AppxPackage -Name 'Claude' -AllUsers -ErrorAction SilentlyContinue); foreach($x in $p){ if($x.InstallLocation -and (Test-Path $x.InstallLocation)){$r+=$x.InstallLocation} }; if($r.Count -eq 0){ $g=Get-ChildItem 'C:\Program Files\WindowsApps' -Directory -Filter 'Claude_*' -Force -ErrorAction SilentlyContinue; foreach($y in @($g)){ $r+=$y.FullName } }; $r"
+   "$r=@(); $p=@(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(?:Claude|ClaudeZhDesktop|AnthropicPBC\.Claude)$' }); foreach($x in $p){ if($x.InstallLocation -and (Test-Path $x.InstallLocation)){$r+=$x.InstallLocation} }; if($r.Count -eq 0){ $g=Get-ChildItem 'C:\Program Files\WindowsApps' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(?:Claude|ClaudeZhDesktop|AnthropicPBC\.Claude)_' }; foreach($y in @($g)){ $r+=$y.FullName } }; $r"
 `) do (
   set "_C=%%D"
   if /i "!_C:~1,1!"==":" (
@@ -504,7 +481,7 @@ echo  [3/5] 卸载 Claude MSIX 应用包（官方机制）...
 echo.
 set "PS1=%TEMP%\claude-uninst-%TS%.ps1"
 >  "%PS1%" echo $ErrorActionPreference = 'Continue'
->> "%PS1%" echo $pkgs = @(Get-AppxPackage -Name 'Claude' -AllUsers -ErrorAction SilentlyContinue)
+>> "%PS1%" echo $pkgs = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue ^| Where-Object { $_.Name -match '^(?:Claude|ClaudeZhDesktop|AnthropicPBC\.Claude)$' })
 >> "%PS1%" echo if ($pkgs.Count -eq 0) { Write-Output 'RESULT:NOTFOUND' } else { foreach ($p in $pkgs) { try { Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction Stop; Write-Output ('RESULT:REMOVED:' + $p.PackageFullName) } catch { Write-Output ('RESULT:FAIL:' + $_.Exception.Message) } } }
 >> "%PS1%" echo $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Where-Object { $_.DisplayName -match 'Claude' })
 >> "%PS1%" echo foreach ($q in $prov) { try { Remove-AppxProvisionedPackage -Online -PackageName $q.PackageName -ErrorAction SilentlyContinue ^| Out-Null; Write-Output ('PROV:REMOVED:' + $q.DisplayName) } catch { Write-Output 'PROV:SKIP' } }
@@ -620,13 +597,17 @@ REM  子程序：刷新状态显示
 REM ============================================================================
 :REFRESH_STATUS
 set "ZHSTAT=未安装"
+set "SVCSTAT="
 if exist "%ZH%\skills-watch.py" set "ZHSTAT=已安装"
-set "SVCSTAT=未注册"
-for /f "usebackq delims=" %%S in (`
+for /f "usebackq delims=" %%Z in (`
   powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-   "$s=Get-Service -Name 'Claude_zh' -ErrorAction SilentlyContinue; if($s){ Write-Output ('已注册(' + $s.Status + ')') } else { Write-Output 'NONE' }"
-`) do set "SVCSTAT=%%S"
-if "!SVCSTAT!"=="NONE" set "SVCSTAT=未注册"
+   "$z=Get-AppxPackage -Name 'ClaudeZhDesktop' -ErrorAction SilentlyContinue | Select-Object -First 1; if($z){ Write-Output ('已安装(自签版 ' + $z.Version + ')') } else { Write-Output 'NONE' }"
+`) do if not "%%Z"=="NONE" set "ZHSTAT=%%Z"
+sc query Claude_zh >nul 2>&1
+if !errorlevel!==0 (
+  set "SVCSTAT=已注册"
+  for /f "tokens=3 delims=: " %%A in ('sc query Claude_zh 2^>nul ^| findstr /I "STATE"') do set "SVCSTAT=已注册(%%A)"
+)
 goto :eof
 
 REM ============================================================================
@@ -737,7 +718,7 @@ REM ============================================================================
 set "_REPO=HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
 
 REM [D1] MSIX 包注册信息（正常卸载后系统会清理，此处检测残留）
-for /f "delims=" %%K in ('reg query "!_REPO!" 2^>nul ^| findstr /I /R "Claude_"') do (
+for /f "delims=" %%K in ('reg query "!_REPO!" 2^>nul ^| findstr /I /R "Claude_ ClaudeZhDesktop_"') do (
   echo    [发现] %%K
   set /a CNT_REG+=1
 )
@@ -779,7 +760,7 @@ set "_REPO=HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Curre
 
 REM [D1] MSIX 包注册信息残留
 set "_N=0"
-for /f "delims=" %%K in ('reg query "!_REPO!" 2^>nul ^| findstr /I /R "Claude_"') do (
+for /f "delims=" %%K in ('reg query "!_REPO!" 2^>nul ^| findstr /I /R "Claude_ ClaudeZhDesktop_"') do (
   echo    - 删除注册表项: %%K
   reg delete "%%K" /f >nul 2>&1
   reg query "%%K" >nul 2>&1

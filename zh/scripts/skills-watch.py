@@ -97,24 +97,36 @@ def grant_write(path):
 # --------------------------------------------------------------------------
 # 基线自愈
 # --------------------------------------------------------------------------
-def heal_locale(cfg_path):
-    if not cfg_path or not os.path.isfile(cfg_path):
-        return False
-    try:
-        with open(cfg_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
-        return False
-    if data.get('locale') == 'zh-Hans':
-        return False
-    try:
-        data['locale'] = 'zh-Hans'
-        with open(cfg_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        _log('heal: locale 已改回 zh-Hans')
-        return True
-    except Exception:
-        return False
+def heal_locale(cfg_path, cfg_paths=None):
+    """locale 自愈：优先处理 configPaths 多候选（含 MSIX LocalCache 虚拟化路径）。
+    文件存在但 locale 不对 -> 改回；文件不存在但父目录在 -> 预建最小配置。"""
+    fixed = False
+    targets = list(cfg_paths or [])
+    if cfg_path and cfg_path not in targets:
+        targets.append(cfg_path)
+    for path in targets:
+        if not path:
+            continue
+        try:
+            if os.path.isfile(path):
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if data.get('locale') == 'zh-Hans':
+                    continue
+                data['locale'] = 'zh-Hans'
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                _log('heal: locale 已改回 zh-Hans -> %s' % path)
+                fixed = True
+            elif os.path.isdir(os.path.dirname(path)):
+                # 目录在、文件还没被应用创建：预建，保证下次启动直接是中文
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write('{"locale":"zh-Hans"}')
+                _log('heal: 预建 config.json（zh-Hans）-> %s' % path)
+                fixed = True
+        except Exception:
+            continue
+    return fixed
 
 
 def heal_json_file(item, payload_name, payload_dir):
@@ -175,7 +187,70 @@ def heal_js(pair):
         return False
 
 
+def heal_asar_js(st):
+    """asar 模式自愈三步（应用自实现 app:// 协议直读归档，unpacked 覆盖无效）：
+      1) apply —— 从归档读原文打补丁，产物重建到 unpacked 暂存（幂等）
+      2) repack—— 把暂存产物物理写入归档（追加数据区 + 更新 header/integrity/exe）
+      3) 清理  —— 删除 unpacked 暂存目录
+    归档被 Claude 回滚/替换（同版本）时自动重打；大版本更新需重跑安装。"""
+    js_state = st.get('js') or {}
+    if not isinstance(js_state, dict) or js_state.get('mode') not in ('asar-unpacked', 'asar-mark', 'asar-repack'):
+        return False
+    asar_path = st.get('asarPath', '')
+    exe_path = st.get('exePath', '')
+    if not asar_path or not os.path.isfile(asar_path):
+        return False
+    node = shutil.which('node')
+    if not node:
+        return False
+    tool_apply = os.path.join(HERE, 'tools', 'asar_patch_wl.js')
+    tool_repack = os.path.join(HERE, 'tools', 'asar_repack.js')
+    if not (os.path.isfile(tool_apply) and os.path.isfile(tool_repack)):
+        return False
+    fixed = False
+    up = asar_path[:-len('.asar')] + '.asar.unpacked' if asar_path.lower().endswith('.asar') else asar_path + '.unpacked'
+    try:
+        if subprocess.run([node, tool_apply, asar_path, 'apply'], capture_output=True,
+                          timeout=120, startupinfo=_startupinfo()).returncode == 0:
+            fixed = True
+    except Exception:
+        pass
+    # 词表暂存重建：repack 的 srcRoot 需要 unpacked/i18n/{zh-Hans,dynamic/zh-Hans}.json
+    try:
+        payload = st.get('payload', '')
+        for rel, payname in (('i18n/zh-Hans.json', 'fe-zh-Hans.json'),
+                             ('i18n/dynamic/zh-Hans.json', 'fe-dynamic-zh-Hans.json')):
+            dst = os.path.join(up, rel.replace('/', os.sep))
+            src = os.path.join(payload, payname)
+            if not os.path.isfile(dst) and os.path.isfile(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(src, dst)
+    except Exception:
+        pass
+    try:
+        args = [node, tool_repack, 'repack', asar_path]
+        if exe_path and os.path.isfile(exe_path):
+            args.append(exe_path)
+        r2 = subprocess.run(args, capture_output=True, timeout=600,
+                            startupinfo=_startupinfo())
+        if r2.returncode == 0 and (b'REPACK_DONE' in r2.stdout or b'REPACK_SKIP' in r2.stdout):
+            _log('heal: asar 归档补丁已确认/重打')
+            fixed = True
+            if os.path.isdir(up):
+                shutil.rmtree(up, ignore_errors=True)
+    except Exception:
+        pass
+    return fixed
+
+
 def selfheal():
+    ctx_path = os.path.join(HERE, 'install-context.json')
+    if os.path.isfile(ctx_path):
+        try:
+            if json.load(open(ctx_path, 'r', encoding='utf-8')).get('mode') == 'store-msix':
+                return 0
+        except Exception:
+            pass
     st_path = os.path.join(HERE, 'state.json')
     if not os.path.isfile(st_path):
         return 0
@@ -187,7 +262,7 @@ def selfheal():
     payload_dir = st.get('payload', '')
     fixed = 0
     try:
-        if heal_locale(st.get('configPath')):
+        if heal_locale(st.get('configPath'), st.get('configPaths')):
             fixed += 1
     except Exception:
         pass
@@ -199,12 +274,22 @@ def selfheal():
                 fixed += 1
         except Exception:
             pass
-    for pair in (st.get('js') or []):
+    js_state = st.get('js') or []
+    if isinstance(js_state, dict) and js_state.get('mode') in ('asar-unpacked', 'asar-mark', 'asar-repack'):
+        # asar 模式：JS 补丁在 asar 内（未改本体），经 asar.unpacked 覆盖。
+        # 自愈即调用 asar_patch_wl.js apply 重新部署 unpacked 补丁文件。
         try:
-            if heal_js(pair):
+            if heal_asar_js(st):
                 fixed += 1
         except Exception:
             pass
+    else:
+        for pair in js_state:
+            try:
+                if heal_js(pair):
+                    fixed += 1
+            except Exception:
+                pass
     return fixed
 
 
@@ -212,8 +297,11 @@ def selfheal():
 # 内核
 # --------------------------------------------------------------------------
 def find_kernel():
+    # 候选：旧版 Claude-3p\claude-code\<ver>\<hash>\claude.exe；
+    #       新版 %USERPROFILE%\.local\bin\claude.exe（5.x 桌面 Code 内核）。
+    # 返回 (path, (mtime, size))，与既有调用方约定一致。
+    cands = []
     base = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Claude-3p', 'claude-code')
-    best = None
     if os.path.isdir(base):
         for ver in os.listdir(base):
             vd = os.path.join(base, ver)
@@ -222,12 +310,18 @@ def find_kernel():
             for h in os.listdir(vd):
                 p = os.path.join(vd, h, 'claude.exe')
                 if os.path.isfile(p):
-                    try:
-                        st = (os.path.getmtime(p), os.path.getsize(p))
-                    except OSError:
-                        continue
-                    if best is None or st[0] > best[1][0]:
-                        best = (p, st)
+                    cands.append(p)
+    p = os.path.join(os.environ.get('USERPROFILE', ''), '.local', 'bin', 'claude.exe')
+    if os.path.isfile(p):
+        cands.append(p)
+    best = None
+    for p in cands:
+        try:
+            st = (os.path.getmtime(p), os.path.getsize(p))
+        except OSError:
+            continue
+        if best is None or st[0] > best[1][0]:
+            best = (p, st)
     return best
 
 

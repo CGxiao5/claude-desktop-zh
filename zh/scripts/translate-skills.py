@@ -38,16 +38,30 @@ SKILL_ZH = {
     'setup-cowork': '引导式设置——安装匹配的插件、试用技能、连接工具。',
     'consolidate-memory': '对记忆文件进行反思性整理——合并重复条目、修正过时信息、精简索引。',
     'explain-usage': '用一张简明的图表，以通俗的语言解释本次会话的 token 都花在了哪里。当用户说“解释一下我的用量”“我的 token 都去哪了”，或要求用量明细时使用。',
+    'draft-design-system': '根据品牌的自有素材（如徽标、字体、配色、指南或代码库），起草一个可添加到本应用中的设计系统文件夹（包含品牌手册、设计令牌、字体文件、组件与资产）。当用户需要创建设计系统、品牌套件、品牌指南或样式规范时使用。',
 }
 
 
 def has_cjk(s):
-    return any('一' <= ch <= '鿿' for ch in s)
+    return any('\u4e00' <= ch <= '\u9fff' for ch in s)
 
 
-def backup_once(path):
-    bak = path + '.zh-bak'
+def _skill_bak_dir():
+    return os.path.join(os.environ.get('USERPROFILE', ''), '.claude', 'zh', 'backup', 'skills-plugin')
+
+
+def backup_once(path, base_root=None):
+    """将技能原文件备份到 ~/.claude/zh/backup/skills-plugin/ 下，绝不污染原目录。"""
+    if base_root:
+        try:
+            rel = os.path.relpath(path, base_root)
+        except ValueError:
+            rel = os.path.basename(path)
+    else:
+        rel = os.path.basename(path)
+    bak = os.path.join(_skill_bak_dir(), rel + '.bak')
     if not os.path.exists(bak):
+        os.makedirs(os.path.dirname(bak), exist_ok=True)
         with open(path, 'rb') as f:
             data = f.read()
         with open(bak, 'wb') as f:
@@ -68,7 +82,7 @@ def load_translations():
     return merged, len(store_tbl)
 
 
-def translate_manifest(path, table, applied=None):
+def translate_manifest(path, table, applied=None, base_root=None):
     raw = io.open(path, encoding='utf-8').read()
     m = json.loads(raw)
     changed = 0
@@ -81,19 +95,27 @@ def translate_manifest(path, table, applied=None):
             if applied is not None:
                 applied[name] = zh
     if changed:
-        backup_once(path)
+        backup_once(path, base_root)
         io.open(path, 'w', encoding='utf-8', newline='').write(
             json.dumps(m, ensure_ascii=False, indent=1))
     return changed
 
 
-# description 行为带引号或不带引号的 YAML 纯量（单行）
-DESC_RE = re.compile(r'^(description:\s*)("(?:[^"\\]|\\.)*"|[^\n"][^\n]*)\s*$', re.M)
+# description 行：支持单行引号/纯量以及 YAML 多行折叠块（> / |）
+DESC_RE = re.compile(
+    r'^(description:\s*)(?:"(?:[^"\\]|\\.)*"|[>|][+-]?\r?\n(?:[ \t]+[^\r\n]*(?:\r?\n|$))+|[^\r\n"]+)',
+    re.M,
+)
 
 
-def translate_skill_md(path, zh):
+def translate_skill_md(path, zh, base_root=None):
     text = io.open(path, encoding='utf-8').read()
-    m = DESC_RE.search(text)
+    # 仅替换 frontmatter 块中的 description，避免误伤正文
+    fm_m = re.match(r'^---\r?\n([\s\S]*?\r?\n)---', text)
+    if not fm_m:
+        return False
+    fm = fm_m.group(1)
+    m = DESC_RE.search(fm)
     if not m:
         return False
     cur = m.group(0)
@@ -101,31 +123,43 @@ def translate_skill_md(path, zh):
         return False
     esc = zh.replace('\\', '\\\\').replace('"', '\\"')
     new = '%s"%s"' % (m.group(1), esc)
-    backup_once(path)
+    backup_once(path, base_root)
+    new_fm = fm[:m.start()] + new + fm[m.end():]
     io.open(path, 'w', encoding='utf-8', newline='').write(
-        text[:m.start()] + new + text[m.end():])
+        text[:fm_m.start(1)] + new_fm + text[fm_m.end(1):])
     return True
 
 
 def main():
-    base = os.path.expandvars(
-        r'%LOCALAPPDATA%\Claude-3p\local-agent-mode-sessions\skills-plugin')
-    if not os.path.isdir(base):
+    bases = [
+        os.path.expandvars(r'%LOCALAPPDATA%\Claude-3p\local-agent-mode-sessions\skills-plugin'),
+        os.path.expandvars(r'%APPDATA%\Claude\local-agent-mode-sessions\skills-plugin'),
+    ]
+    bases = [b for b in bases if os.path.isdir(b)]
+    if not bases:
         print('[技能汉化] 未找到 skills-plugin 目录，跳过')
         return 0
     table, n_store = load_translations()
     applied = {}          # 实际生效的 技能名->中文描述
     total_m = total_s = 0
-    for dp, dn, fn in os.walk(base):
-        if 'manifest.json' in fn:
-            total_m += translate_manifest(os.path.join(dp, 'manifest.json'),
-                                          table, applied)
-        for name, zh in table.items():
-            md = os.path.join(dp, 'skills', name, 'SKILL.md')
-            if os.path.isfile(md):
-                if translate_skill_md(md, zh):
-                    total_s += 1
-                    applied[name] = zh
+    for base in bases:
+        for dp, dn, fn in os.walk(base):
+            # 清理历史遗留的同目录 .zh-bak（避免 Claude 报 unexpected entry），仅删不回滚
+            for f in fn:
+                if f.endswith('.zh-bak'):
+                    try:
+                        os.remove(os.path.join(dp, f))
+                    except OSError:
+                        pass
+            if 'manifest.json' in fn:
+                total_m += translate_manifest(
+                    os.path.join(dp, 'manifest.json'), table, applied, base_root=base)
+            for name, zh in table.items():
+                md = os.path.join(dp, 'skills', name, 'SKILL.md')
+                if os.path.isfile(md):
+                    if translate_skill_md(md, zh, base_root=base):
+                        total_s += 1
+                        applied[name] = zh
 
     # 回写词条仓库：本次真正生效的译文落盘，下次直接复用（无需重翻）
     if applied:
