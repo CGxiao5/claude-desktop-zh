@@ -146,7 +146,6 @@ claude-desktop-zh/
     └── tools/
         ├── refresh_zh_package.ps1     # 离线镜像 → 槽位注入 → 自签安装全链路
         ├── create_zh_package.ps1      # AppxManifest 改写 + 自签 + 原生 AppLink 快捷方式
-        ├── update_zh_package.ps1      # 从已有 MSIX 快速重装并核验日志
         ├── asar_slot_inject.js        # ASAR 等长/尾部重定位注入 + integrity 与 exe 同步
         ├── make_slot_manifest.js      # ion-dist.asar 注入清单与前端语言锁定
         ├── make_manifest_app.js       # app.asar 注入清单（shell/frame-shell/.skill/3P 路由）
